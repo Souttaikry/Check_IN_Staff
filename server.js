@@ -23,12 +23,20 @@ const scrypt = promisify(crypto.scrypt);
 
 const PORT = Number(process.env.PORT || 3000);
 const HOST = "127.0.0.1";
+const IS_VERCEL = Boolean(process.env.VERCEL);
+const databaseUrl = process.env.MYSQL_URL || process.env.DATABASE_URL;
+const parsedDatabaseUrl = databaseUrl ? new URL(databaseUrl) : null;
+if (parsedDatabaseUrl && parsedDatabaseUrl.protocol !== "mysql:") {
+  throw new Error("MYSQL_URL or DATABASE_URL must use the mysql:// protocol.");
+}
 const DB = {
-  host: process.env.MYSQL_HOST || "127.0.0.1",
-  port: Number(process.env.MYSQL_PORT || 3306),
-  user: process.env.MYSQL_USER || "root",
-  password: process.env.MYSQL_PASSWORD || "1234",
-  database: process.env.MYSQL_DATABASE || "cg_checkin",
+  host: (parsedDatabaseUrl && parsedDatabaseUrl.hostname) || process.env.MYSQL_HOST || "127.0.0.1",
+  port: Number((parsedDatabaseUrl && parsedDatabaseUrl.port) || process.env.MYSQL_PORT || 3306),
+  user: (parsedDatabaseUrl && decodeURIComponent(parsedDatabaseUrl.username)) || process.env.MYSQL_USER || "root",
+  password: (parsedDatabaseUrl && decodeURIComponent(parsedDatabaseUrl.password)) || process.env.MYSQL_PASSWORD || "1234",
+  database: (parsedDatabaseUrl && decodeURIComponent(parsedDatabaseUrl.pathname.replace(/^\/+/, ""))) ||
+    process.env.MYSQL_DATABASE || "cg_checkin",
+  ssl: process.env.MYSQL_SSL === "true" ? {} : undefined,
 };
 const LEAVE_YEARS = [2026, 2027];
 const SESSION_COOKIE = "cg_session";
@@ -66,14 +74,20 @@ function sessionToken(request) {
 }
 
 function setSessionCookie(response, token) {
+  const secure = IS_VERCEL ? "; Secure" : "";
   response.setHeader(
     "Set-Cookie",
-    SESSION_COOKIE + "=" + token + "; HttpOnly; SameSite=Strict; Path=/; Max-Age=" + SESSION_TTL_SECONDS,
+    SESSION_COOKIE + "=" + token + "; HttpOnly; SameSite=Strict; Path=/; Max-Age=" +
+      SESSION_TTL_SECONDS + secure,
   );
 }
 
 function clearSessionCookie(response) {
-  response.setHeader("Set-Cookie", SESSION_COOKIE + "=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0");
+  const secure = IS_VERCEL ? "; Secure" : "";
+  response.setHeader(
+    "Set-Cookie",
+    SESSION_COOKIE + "=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0" + secure,
+  );
 }
 
 async function authenticate(request) {
@@ -162,21 +176,23 @@ async function logoutAccount(request, response) {
 // ---------- database setup ----------
 
 async function initDatabase() {
-  const admin = await mysql.createConnection({
-    host: DB.host, port: DB.port, user: DB.user, password: DB.password,
-  });
-  try {
-    await admin.query(
-      "CREATE DATABASE IF NOT EXISTS `" + DB.database + "` CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci",
-    );
-  } finally {
-    await admin.end();
+  if (!IS_VERCEL) {
+    const admin = await mysql.createConnection({
+      host: DB.host, port: DB.port, user: DB.user, password: DB.password, ssl: DB.ssl,
+    });
+    try {
+      await admin.query(
+        "CREATE DATABASE IF NOT EXISTS `" + DB.database + "` CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci",
+      );
+    } finally {
+      await admin.end();
+    }
   }
 
   const nextPool = mysql.createPool({
     ...DB,
     waitForConnections: true,
-    connectionLimit: 5,
+    connectionLimit: IS_VERCEL ? 2 : 5,
     dateStrings: true,
     charset: "utf8mb4",
   });
@@ -210,9 +226,15 @@ async function initDatabase() {
     ) ENGINE=InnoDB`);
     const [leaveYearColumn] = await nextPool.query("SHOW COLUMNS FROM leave_taken LIKE 'leave_year'");
     if (leaveYearColumn.length === 0) {
-      await nextPool.query(
-        "ALTER TABLE leave_taken ADD COLUMN leave_year SMALLINT UNSIGNED NOT NULL DEFAULT 2026 AFTER staff_index, DROP PRIMARY KEY, ADD PRIMARY KEY (staff_index, leave_year, month)",
-      );
+      try {
+        await nextPool.query(
+          "ALTER TABLE leave_taken ADD COLUMN leave_year SMALLINT UNSIGNED NOT NULL DEFAULT 2026 AFTER staff_index, DROP PRIMARY KEY, ADD PRIMARY KEY (staff_index, leave_year, month)",
+        );
+      } catch (error) {
+        if (error.code !== "ER_DUP_FIELDNAME") throw error;
+        const [migratedColumn] = await nextPool.query("SHOW COLUMNS FROM leave_taken LIKE 'leave_year'");
+        if (migratedColumn.length === 0) throw error;
+      }
     }
     await nextPool.query(`CREATE TABLE IF NOT EXISTS leave_entitlement (
       staff_index TINYINT UNSIGNED NOT NULL,
@@ -263,9 +285,9 @@ async function seed(db) {
     await connection.beginTransaction();
     for (let i = 0; i < STAFF.length; i += 1) {
       const [name, annual, months] = STAFF[i];
-      await connection.query("INSERT INTO staff (staff_index, name, annual_leave) VALUES (?, ?, ?)", [i, name, annual]);
+      await connection.query("INSERT IGNORE INTO staff (staff_index, name, annual_leave) VALUES (?, ?, ?)", [i, name, annual]);
       await connection.query(
-        "INSERT INTO leave_taken (staff_index, leave_year, month, days) VALUES ?",
+        "INSERT IGNORE INTO leave_taken (staff_index, leave_year, month, days) VALUES ?",
         [months.map((days, m) => [i, 2026, m + 1, days])],
       );
     }
@@ -277,7 +299,7 @@ async function seed(db) {
           rows.push([Number(month), i, d, values[d] || "."]);
         }
       });
-      await connection.query("INSERT INTO attendance (month, staff_index, day, value) VALUES ?", [rows]);
+      await connection.query("INSERT IGNORE INTO attendance (month, staff_index, day, value) VALUES ?", [rows]);
     }
     await connection.commit();
     console.log("New database seeded with the original 2026 data.");
@@ -514,6 +536,14 @@ async function clearCheckins() {
 // ---------- HTTP ----------
 
 async function readJson(request) {
+  if (request.body !== undefined) {
+    if (typeof request.body !== "string" && !Buffer.isBuffer(request.body)) return request.body;
+    try {
+      return JSON.parse(String(request.body));
+    } catch (error) {
+      throw httpError("Request body must be valid JSON.", 400);
+    }
+  }
   let body = "";
   for await (const chunk of request) {
     body += chunk;
@@ -534,7 +564,7 @@ function sendJson(response, statusCode, value) {
   response.end(JSON.stringify(value));
 }
 
-function serveStatic(request, response, pathname) {
+async function serveStatic(response, pathname) {
   const requested = pathname === "/" ? "index.html" :
     pathname === "/login" ? "login.html" : decodeURIComponent(pathname.slice(1));
   if (!["index.html", "login.html", "Styles.css", "styles.css"].includes(requested)) {
@@ -542,23 +572,31 @@ function serveStatic(request, response, pathname) {
     return;
   }
   const filename = path.join(ROOT, requested === "styles.css" ? "Styles.css" : requested);
-  fs.readFile(filename, (error, contents) => {
-    if (error) {
+  let contents;
+  try {
+    contents = await fs.promises.readFile(filename);
+  } catch (error) {
+    if (error.code === "ENOENT") {
       sendJson(response, 404, { error: "File not found." });
       return;
     }
-    response.writeHead(200, {
-      "Content-Type": MIME_TYPES[path.extname(filename)] || "application/octet-stream",
-      "Cache-Control": "no-store",
-    });
-    response.end(contents);
+    throw error;
+  }
+  response.writeHead(200, {
+    "Content-Type": MIME_TYPES[path.extname(filename)] || "application/octet-stream",
+    "Cache-Control": "no-store",
   });
+  response.end(contents);
 }
 
 async function handle(request, response) {
   const url = new URL(request.url, "http://" + HOST);
   if (url.pathname.startsWith("/api/")) {
-    if (request.headers.origin && request.headers.origin !== "http://" + HOST + ":" + PORT) {
+    const requestHost = request.headers["x-forwarded-host"] || request.headers.host || HOST + ":" + PORT;
+    const requestProtocol = request.headers["x-forwarded-proto"] || "http";
+    const expectedOrigin = String(requestProtocol).split(",")[0].trim() + "://" +
+      String(requestHost).split(",")[0].trim();
+    if (request.headers.origin && request.headers.origin !== expectedOrigin) {
       sendJson(response, 403, { error: "Cross-origin requests are not allowed." });
       return;
     }
@@ -618,7 +656,7 @@ async function handle(request, response) {
       return;
     }
   }
-  serveStatic(request, response, url.pathname);
+  await serveStatic(response, url.pathname);
 }
 
 async function main() {
@@ -641,4 +679,6 @@ async function main() {
   });
 }
 
-main();
+module.exports = handle;
+
+if (require.main === module) main();

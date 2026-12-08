@@ -17,12 +17,26 @@ SETUP (Windows, Node.js 18 or newer, MySQL running)
    Passwords must be at least 12 characters. Sign-in sessions expire after 8 hours.
    Any valid email address can register; mailbox ownership is not verified.
 
-On first start the app creates the database (default name: cg_checkin), the
-tables, and fills them with the original 2026 data (leave balances, November
-and December attendance). Leave balances also support 2027, with 18 annual
-leave days granted to every staff member. Existing 2026 balances are preserved
-when the database is upgraded. After that your changes are kept in MySQL, and
-restarting does not overwrite anything.
+VERCEL DEPLOYMENT
+-----------------
+1. Set Vercel's Root Directory to the folder containing package.json, server.js,
+   and vercel.json (cg-staff-checkin-2026 in this workspace; use "." if this
+   folder is already the repository root).
+2. Create an external MySQL database first. Vercel cannot connect to MySQL on
+   your computer. Add either MYSQL_URL (or DATABASE_URL), or MYSQL_HOST,
+   MYSQL_PORT, MYSQL_USER, MYSQL_PASSWORD, and MYSQL_DATABASE as Vercel
+   environment variables. Set MYSQL_SSL=true if your provider requires TLS.
+3. Give the MySQL user permission to create tables. The database itself must
+   already exist; the app creates its tables and initial data on first use.
+   Redeploy after setting the variables. Your existing local database is not
+   copied to the hosted database automatically.
+
+On first local start the app creates the database (default name: cg_checkin),
+the tables, and fills them with the original 2026 data (leave balances,
+November and December attendance). Leave balances also support 2027, with
+18 annual leave days granted to every staff member. Existing 2026 balances are
+preserved when the database is upgraded. After that your changes are kept in
+MySQL, and restarting does not overwrite anything.
 
 TABLES
 ------
