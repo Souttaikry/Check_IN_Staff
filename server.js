@@ -55,13 +55,20 @@ function getDatabaseConfig() {
   if (!/^[A-Za-z0-9_]+$/.test(database)) {
     throw new Error("MYSQL_DATABASE may only contain letters, digits and underscores.");
   }
+  const sslCaFile = process.env.MYSQL_SSL_CA_FILE;
+  const serverPublicKeyFile = process.env.MYSQL_SERVER_PUBLIC_KEY_FILE;
   return {
     host: (parsedDatabaseUrl && parsedDatabaseUrl.hostname) || process.env.MYSQL_HOST || "127.0.0.1",
     port: Number((parsedDatabaseUrl && parsedDatabaseUrl.port) || process.env.MYSQL_PORT || 3306),
     user: (parsedDatabaseUrl && decodeURIComponent(parsedDatabaseUrl.username)) || process.env.MYSQL_USER || "root",
     password: (parsedDatabaseUrl && decodeURIComponent(parsedDatabaseUrl.password)) || process.env.MYSQL_PASSWORD || "1234",
     database,
-    ssl: process.env.MYSQL_SSL === "true" ? {} : undefined,
+    ssl: process.env.MYSQL_SSL === "true"
+      ? (sslCaFile ? { ca: fs.readFileSync(path.resolve(ROOT, sslCaFile), "utf8") } : {})
+      : undefined,
+    serverPublicKey: serverPublicKeyFile
+      ? fs.readFileSync(path.resolve(ROOT, serverPublicKeyFile), "utf8")
+      : undefined,
   };
 }
 
@@ -189,7 +196,12 @@ async function initDatabase() {
   const DB = getDatabaseConfig();
   if (!IS_VERCEL) {
     const admin = await mysql.createConnection({
-      host: DB.host, port: DB.port, user: DB.user, password: DB.password, ssl: DB.ssl,
+      host: DB.host,
+      port: DB.port,
+      user: DB.user,
+      password: DB.password,
+      ssl: DB.ssl,
+      serverPublicKey: DB.serverPublicKey,
     });
     try {
       await admin.query(
@@ -328,6 +340,7 @@ function dbErrorMessage(error) {
     ER_ACCESS_DENIED_ERROR: "MySQL rejected the user name or password. Check MYSQL_USER / MYSQL_PASSWORD in .env.",
     ER_DBACCESS_DENIED_ERROR: "This MySQL user may not create or use the database. Grant it access or use another user.",
     ENOTFOUND: "The MySQL host name could not be found. Check MYSQL_HOST.",
+    PUBLIC_KEY_RETRIEVAL_NOT_ALLOWED: "Enable TLS with MYSQL_SSL=true, or configure MYSQL_SERVER_PUBLIC_KEY_FILE with a trusted server public-key PEM. Avoid allowing public-key retrieval on an untrusted network.",
   };
   return (hints[error.code] ? hints[error.code] + " " : "") + "(" + (error.code || "error") + ": " + error.message + ")";
 }

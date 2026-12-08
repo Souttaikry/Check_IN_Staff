@@ -8,6 +8,12 @@ SETUP (Windows, Node.js 18 or newer, MySQL running)
 1. Start MySQL (XAMPP / WAMP / MySQL Server / MariaDB all work).
 2. Copy ".env.example" to ".env" and set your MySQL user and password.
    XAMPP default is user root with an empty password, so often no change is needed.
+   If MySQL reports PUBLIC_KEY_RETRIEVAL_NOT_ALLOWED, enable TLS with
+   MYSQL_SSL=true. If the server uses a private CA, set MYSQL_SSL_CA_FILE to
+   its trusted CA PEM file. Alternatively, when TLS is unavailable, set
+   MYSQL_SERVER_PUBLIC_KEY_FILE to a trusted server RSA public-key PEM file.
+   Relative certificate paths are resolved from this folder. Do not enable
+   public-key retrieval on an untrusted network.
 3. In this folder run:
 
      npm install
@@ -25,7 +31,9 @@ VERCEL DEPLOYMENT
 2. Create an external MySQL database first. Vercel cannot connect to MySQL on
    your computer. Add either MYSQL_URL (or DATABASE_URL), or MYSQL_HOST,
    MYSQL_PORT, MYSQL_USER, MYSQL_PASSWORD, and MYSQL_DATABASE as Vercel
-   environment variables. Set MYSQL_SSL=true if your provider requires TLS.
+   environment variables. Set MYSQL_SSL=true if your provider requires TLS;
+   use MYSQL_SSL_CA_FILE for a private CA, or MYSQL_SERVER_PUBLIC_KEY_FILE
+   for a trusted server RSA public key if TLS is unavailable.
 3. Give the MySQL user permission to create tables. The database itself must
    already exist; the app creates its tables and initial data on first use.
    Redeploy after setting the variables. Your existing local database is not
