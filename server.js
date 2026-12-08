@@ -24,27 +24,9 @@ const scrypt = promisify(crypto.scrypt);
 const PORT = Number(process.env.PORT || 3000);
 const HOST = "127.0.0.1";
 const IS_VERCEL = Boolean(process.env.VERCEL);
-const databaseUrl = process.env.MYSQL_URL || process.env.DATABASE_URL;
-const parsedDatabaseUrl = databaseUrl ? new URL(databaseUrl) : null;
-if (parsedDatabaseUrl && parsedDatabaseUrl.protocol !== "mysql:") {
-  throw new Error("MYSQL_URL or DATABASE_URL must use the mysql:// protocol.");
-}
-const DB = {
-  host: (parsedDatabaseUrl && parsedDatabaseUrl.hostname) || process.env.MYSQL_HOST || "127.0.0.1",
-  port: Number((parsedDatabaseUrl && parsedDatabaseUrl.port) || process.env.MYSQL_PORT || 3306),
-  user: (parsedDatabaseUrl && decodeURIComponent(parsedDatabaseUrl.username)) || process.env.MYSQL_USER || "root",
-  password: (parsedDatabaseUrl && decodeURIComponent(parsedDatabaseUrl.password)) || process.env.MYSQL_PASSWORD || "1234",
-  database: (parsedDatabaseUrl && decodeURIComponent(parsedDatabaseUrl.pathname.replace(/^\/+/, ""))) ||
-    process.env.MYSQL_DATABASE || "cg_checkin",
-  ssl: process.env.MYSQL_SSL === "true" ? {} : undefined,
-};
 const LEAVE_YEARS = [2026, 2027];
 const SESSION_COOKIE = "cg_session";
 const SESSION_TTL_SECONDS = 8 * 60 * 60;
-if (!/^[A-Za-z0-9_]+$/.test(DB.database)) {
-  console.error("MYSQL_DATABASE may only contain letters, digits and underscores.");
-  process.exit(1);
-}
 const YEAR = 2026;
 const MIME_TYPES = {
   ".html": "text/html; charset=utf-8",
@@ -54,6 +36,34 @@ const MIME_TYPES = {
 let pool = null;
 let readyPromise = null;
 let staffCount = STAFF.length;
+
+function getDatabaseConfig() {
+  const databaseUrl = process.env.MYSQL_URL || process.env.DATABASE_URL;
+  let parsedDatabaseUrl = null;
+  if (databaseUrl) {
+    try {
+      parsedDatabaseUrl = new URL(databaseUrl);
+    } catch (error) {
+      throw new Error("MYSQL_URL or DATABASE_URL must be a valid mysql:// URL.");
+    }
+    if (parsedDatabaseUrl.protocol !== "mysql:") {
+      throw new Error("MYSQL_URL or DATABASE_URL must use the mysql:// protocol.");
+    }
+  }
+  const database = (parsedDatabaseUrl && decodeURIComponent(parsedDatabaseUrl.pathname.replace(/^\/+/, ""))) ||
+    process.env.MYSQL_DATABASE || "cg_checkin";
+  if (!/^[A-Za-z0-9_]+$/.test(database)) {
+    throw new Error("MYSQL_DATABASE may only contain letters, digits and underscores.");
+  }
+  return {
+    host: (parsedDatabaseUrl && parsedDatabaseUrl.hostname) || process.env.MYSQL_HOST || "127.0.0.1",
+    port: Number((parsedDatabaseUrl && parsedDatabaseUrl.port) || process.env.MYSQL_PORT || 3306),
+    user: (parsedDatabaseUrl && decodeURIComponent(parsedDatabaseUrl.username)) || process.env.MYSQL_USER || "root",
+    password: (parsedDatabaseUrl && decodeURIComponent(parsedDatabaseUrl.password)) || process.env.MYSQL_PASSWORD || "1234",
+    database,
+    ssl: process.env.MYSQL_SSL === "true" ? {} : undefined,
+  };
+}
 
 function daysInMonth(month) {
   return new Date(YEAR, month, 0).getDate();
@@ -176,6 +186,7 @@ async function logoutAccount(request, response) {
 // ---------- database setup ----------
 
 async function initDatabase() {
+  const DB = getDatabaseConfig();
   if (!IS_VERCEL) {
     const admin = await mysql.createConnection({
       host: DB.host, port: DB.port, user: DB.user, password: DB.password, ssl: DB.ssl,
@@ -662,6 +673,7 @@ async function handle(request, response) {
 async function main() {
   try {
     await ensureReady();
+    const DB = getDatabaseConfig();
     console.log("Connected to MySQL database \"" + DB.database + "\" on " + DB.host + ":" + DB.port + ".");
   } catch (error) {
     console.error(error.message);
