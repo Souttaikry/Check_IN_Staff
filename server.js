@@ -55,10 +55,22 @@ function getDatabaseConfig() {
   if (!/^[A-Za-z0-9_]+$/.test(database)) {
     throw new Error("MYSQL_DATABASE may only contain letters, digits and underscores.");
   }
+  const host = (parsedDatabaseUrl && parsedDatabaseUrl.hostname) || process.env.MYSQL_HOST || "127.0.0.1";
+  const normalizedHost = host.toLowerCase().replace(/^\[|\]$/g, "");
+  const isLoopbackHost = normalizedHost === "localhost" ||
+    normalizedHost.endsWith(".localhost") ||
+    normalizedHost === "::1" ||
+    normalizedHost.startsWith("127.");
+  if (IS_VERCEL && !databaseUrl && !process.env.MYSQL_HOST) {
+    throw new Error("Configure MYSQL_URL or MYSQL_HOST in Vercel with a remotely reachable MySQL database.");
+  }
+  if (IS_VERCEL && isLoopbackHost) {
+    throw new Error("Vercel cannot connect to localhost. Use the remote host from your MySQL provider in MYSQL_URL or MYSQL_HOST.");
+  }
   const sslCaFile = process.env.MYSQL_SSL_CA_FILE;
   const serverPublicKeyFile = process.env.MYSQL_SERVER_PUBLIC_KEY_FILE;
   return {
-    host: (parsedDatabaseUrl && parsedDatabaseUrl.hostname) || process.env.MYSQL_HOST || "127.0.0.1",
+    host,
     port: Number((parsedDatabaseUrl && parsedDatabaseUrl.port) || process.env.MYSQL_PORT || 3306),
     user: (parsedDatabaseUrl && decodeURIComponent(parsedDatabaseUrl.username)) || process.env.MYSQL_USER || "root",
     password: (parsedDatabaseUrl && decodeURIComponent(parsedDatabaseUrl.password)) || process.env.MYSQL_PASSWORD || "1234",
