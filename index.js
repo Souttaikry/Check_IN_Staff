@@ -6,7 +6,7 @@ module.exports = async function vercelHandler(request, response) {
       url.searchParams.delete("__path");
       request.url = originalPath + url.search;
     }
-    const handle = require("../server");
+    const handle = require("./server");
     await handle(request, response);
   } catch (error) {
     const status = error.statusCode || 500;
