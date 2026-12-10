@@ -2,7 +2,7 @@
   "name": "cg-staff-checkin-2026",
   "version": "2.0.0",
   "private": true,
-  "description": "CG staff check-in and leave tracker backed by MySQL",
+  "description": "CG staff check-in and leave tracker backed by MongoDB Atlas",
   "scripts": {
     "start": "node server.js"
   },
@@ -10,6 +10,6 @@
     "node": ">=18"
   },
   "dependencies": {
-    "mysql2": "^3.11.0"
+    "mongodb": "^6.22.0"
   }
 }

@@ -3,7 +3,7 @@ const fs = require("node:fs");
 const path = require("node:path");
 const crypto = require("node:crypto");
 const { promisify } = require("node:util");
-const mysql = require("mysql2/promise");
+const { MongoClient } = require("mongodb");
 const { STAFF, ATTENDANCE, expand } = require("./seed");
 
 const ROOT = __dirname;
@@ -33,55 +33,52 @@ const MIME_TYPES = {
   ".css": "text/css; charset=utf-8",
 };
 
-let pool = null;
+let client = null;
+let db = null;
 let readyPromise = null;
 let staffCount = STAFF.length;
 
 function getDatabaseConfig() {
-  const databaseUrl = process.env.MYSQL_URL || process.env.DATABASE_URL;
-  let parsedDatabaseUrl = null;
-  if (databaseUrl) {
-    try {
-      parsedDatabaseUrl = new URL(databaseUrl);
-    } catch (error) {
-      throw new Error("MYSQL_URL or DATABASE_URL must be a valid mysql:// URL.");
-    }
-    if (parsedDatabaseUrl.protocol !== "mysql:") {
-      throw new Error("MYSQL_URL or DATABASE_URL must use the mysql:// protocol.");
-    }
+  const uri = process.env.MONGODB_URI || process.env.MONGODB_ATLAS_URI;
+  if (!uri) throw new Error("Set MONGODB_URI to your MongoDB Atlas connection string.");
+
+  let parsedUri;
+  try {
+    parsedUri = new URL(uri);
+  } catch (error) {
+    throw new Error("MONGODB_URI must be a valid MongoDB connection string.");
   }
-  const database = (parsedDatabaseUrl && decodeURIComponent(parsedDatabaseUrl.pathname.replace(/^\/+/, ""))) ||
-    process.env.MYSQL_DATABASE || "cg_checkin";
-  if (!/^[A-Za-z0-9_]+$/.test(database)) {
-    throw new Error("MYSQL_DATABASE may only contain letters, digits and underscores.");
+  if (parsedUri.protocol !== "mongodb:" && parsedUri.protocol !== "mongodb+srv:") {
+    throw new Error("MONGODB_URI must use the mongodb:// or mongodb+srv:// protocol.");
   }
-  const host = (parsedDatabaseUrl && parsedDatabaseUrl.hostname) || process.env.MYSQL_HOST || "127.0.0.1";
-  const normalizedHost = host.toLowerCase().replace(/^\[|\]$/g, "");
-  const isLoopbackHost = normalizedHost === "localhost" ||
-    normalizedHost.endsWith(".localhost") ||
-    normalizedHost === "::1" ||
-    normalizedHost.startsWith("127.");
-  if (IS_VERCEL && !databaseUrl && !process.env.MYSQL_HOST) {
-    throw new Error("Configure MYSQL_URL or MYSQL_HOST in Vercel with a remotely reachable MySQL database.");
-  }
+
+  const database = process.env.MONGODB_DATABASE ||
+    decodeURIComponent(parsedUri.pathname.replace(/^\/+/, "")) || "cg_checkin";
+  const host = parsedUri.hostname.toLowerCase().replace(/^\[|\]$/g, "");
+  const isLoopbackHost = host === "localhost" || host.endsWith(".localhost") ||
+    host === "::1" || host.startsWith("127.");
   if (IS_VERCEL && isLoopbackHost) {
-    throw new Error("Vercel cannot connect to localhost. Use the remote host from your MySQL provider in MYSQL_URL or MYSQL_HOST.");
+    throw new Error("Vercel cannot connect to localhost. Use a remotely reachable MongoDB Atlas cluster.");
   }
-  const sslCaFile = process.env.MYSQL_SSL_CA_FILE;
-  const serverPublicKeyFile = process.env.MYSQL_SERVER_PUBLIC_KEY_FILE;
-  return {
-    host,
-    port: Number((parsedDatabaseUrl && parsedDatabaseUrl.port) || process.env.MYSQL_PORT || 3306),
-    user: (parsedDatabaseUrl && decodeURIComponent(parsedDatabaseUrl.username)) || process.env.MYSQL_USER || "root",
-    password: (parsedDatabaseUrl && decodeURIComponent(parsedDatabaseUrl.password)) || process.env.MYSQL_PASSWORD || "1234",
-    database,
-    ssl: process.env.MYSQL_SSL === "true"
-      ? (sslCaFile ? { ca: fs.readFileSync(path.resolve(ROOT, sslCaFile), "utf8") } : {})
-      : undefined,
-    serverPublicKey: serverPublicKeyFile
-      ? fs.readFileSync(path.resolve(ROOT, serverPublicKeyFile), "utf8")
-      : undefined,
-  };
+  return { uri, database };
+}
+
+async function connectToMongoDB(config) {
+  const nextClient = new MongoClient(config.uri, { maxPoolSize: IS_VERCEL ? 5 : 10 });
+  try {
+    await nextClient.connect();
+    return { client: nextClient, db: nextClient.db(config.database) };
+  } catch (error) {
+    await nextClient.close().catch(() => {});
+    throw error;
+  }
+}
+
+async function disconnectFromMongoDB() {
+  const activeClient = client;
+  client = null;
+  db = null;
+  if (activeClient) await activeClient.close();
 }
 
 function daysInMonth(month) {
@@ -123,21 +120,29 @@ async function authenticate(request) {
   const token = sessionToken(request);
   if (!token) return null;
   const tokenHash = crypto.createHash("sha256").update(token).digest("hex");
-  const [rows] = await pool.query(
-    "SELECT app_user.email FROM app_session JOIN app_user ON app_session.user_id = app_user.id WHERE app_session.token_hash = ? AND app_session.expires_at > UTC_TIMESTAMP()",
-    [tokenHash],
+  const session = await db.collection("sessions").findOne({
+    tokenHash,
+    expiresAt: { $gt: new Date() },
+  });
+  if (!session) return null;
+  const user = await db.collection("users").findOne(
+    { _id: session.userId },
+    { projection: { email: 1 } },
   );
-  return rows[0] || null;
+  return user ? { email: user.email } : null;
 }
 
 async function issueSession(userId, response) {
   const token = crypto.randomBytes(32).toString("base64url");
   const tokenHash = crypto.createHash("sha256").update(token).digest("hex");
-  await pool.query("DELETE FROM app_session WHERE expires_at <= UTC_TIMESTAMP()");
-  await pool.query(
-    "INSERT INTO app_session (token_hash, user_id, expires_at) VALUES (?, ?, DATE_ADD(UTC_TIMESTAMP(), INTERVAL 8 HOUR))",
-    [tokenHash, userId],
-  );
+  const sessions = db.collection("sessions");
+  await sessions.deleteMany({ expiresAt: { $lte: new Date() } });
+  await sessions.insertOne({
+    tokenHash,
+    userId,
+    expiresAt: new Date(Date.now() + SESSION_TTL_SECONDS * 1000),
+    createdAt: new Date(),
+  });
   setSessionCookie(response, token);
 }
 
@@ -155,17 +160,20 @@ async function registerAccount(body, response) {
   }
   const salt = crypto.randomBytes(16).toString("hex");
   const passwordHash = await scrypt(password, salt, 64);
-  let result;
+  let user;
   try {
-    [result] = await pool.query(
-      "INSERT INTO app_user (email, password_salt, password_hash) VALUES (?, ?, ?)",
-      [email, salt, passwordHash.toString("hex")],
-    );
+    const result = await db.collection("users").insertOne({
+      email,
+      passwordSalt: salt,
+      passwordHash: passwordHash.toString("hex"),
+      createdAt: new Date(),
+    });
+    user = { _id: result.insertedId };
   } catch (error) {
-    if (error.code === "ER_DUP_ENTRY") throw httpError("An account already exists for this email.", 409);
+    if (error.code === 11000) throw httpError("An account already exists for this email.", 409);
     throw error;
   }
-  await issueSession(result.insertId, response);
+  await issueSession(user._id, response);
   return { authenticated: true, email };
 }
 
@@ -175,20 +183,16 @@ async function loginAccount(body, response) {
   }
   const email = typeof body.email === "string" ? body.email.trim().toLowerCase() : "";
   const password = typeof body.password === "string" ? body.password : "";
-  const [rows] = await pool.query(
-    "SELECT id, email, password_salt, password_hash FROM app_user WHERE email = ? LIMIT 1",
-    [email],
-  );
-  const user = rows[0];
+  const user = await db.collection("users").findOne({ email });
   if (!user || Buffer.byteLength(password, "utf8") > 1024) {
     throw httpError("Invalid email or password.", 401);
   }
-  const passwordHash = await scrypt(password, user.password_salt, 64);
-  const savedHash = Buffer.from(user.password_hash, "hex");
+  const passwordHash = await scrypt(password, user.passwordSalt, 64);
+  const savedHash = Buffer.from(user.passwordHash, "hex");
   if (savedHash.length !== passwordHash.length || !crypto.timingSafeEqual(savedHash, passwordHash)) {
     throw httpError("Invalid email or password.", 401);
   }
-  await issueSession(user.id, response);
+  await issueSession(user._id, response);
   return { authenticated: true, email: user.email };
 }
 
@@ -196,7 +200,7 @@ async function logoutAccount(request, response) {
   const token = sessionToken(request);
   if (token) {
     const tokenHash = crypto.createHash("sha256").update(token).digest("hex");
-    await pool.query("DELETE FROM app_session WHERE token_hash = ?", [tokenHash]);
+    await db.collection("sessions").deleteOne({ tokenHash });
   }
   clearSessionCookie(response);
   return { ok: true };
@@ -205,163 +209,114 @@ async function logoutAccount(request, response) {
 // ---------- database setup ----------
 
 async function initDatabase() {
-  const DB = getDatabaseConfig();
-  if (!IS_VERCEL) {
-    const admin = await mysql.createConnection({
-      host: DB.host,
-      port: DB.port,
-      user: DB.user,
-      password: DB.password,
-      ssl: DB.ssl,
-      serverPublicKey: DB.serverPublicKey,
-    });
-    try {
-      await admin.query(
-        "CREATE DATABASE IF NOT EXISTS `" + DB.database + "` CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci",
-      );
-    } finally {
-      await admin.end();
-    }
-  }
-
-  const nextPool = mysql.createPool({
-    ...DB,
-    waitForConnections: true,
-    connectionLimit: IS_VERCEL ? 2 : 5,
-    dateStrings: true,
-    charset: "utf8mb4",
-  });
+  const config = getDatabaseConfig();
+  const connection = await connectToMongoDB(config);
+  const nextClient = connection.client;
+  const nextDb = connection.db;
   try {
-    await nextPool.query(`CREATE TABLE IF NOT EXISTS app_user (
-      id INT UNSIGNED NOT NULL AUTO_INCREMENT PRIMARY KEY,
-      email VARCHAR(254) NOT NULL UNIQUE,
-      password_salt CHAR(32) NOT NULL,
-      password_hash CHAR(128) NOT NULL,
-      created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
-    ) ENGINE=InnoDB`);
-    await nextPool.query(`CREATE TABLE IF NOT EXISTS app_session (
-      token_hash CHAR(64) CHARACTER SET ascii COLLATE ascii_bin NOT NULL PRIMARY KEY,
-      user_id INT UNSIGNED NOT NULL,
-      expires_at DATETIME NOT NULL,
-      created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
-      FOREIGN KEY (user_id) REFERENCES app_user (id) ON DELETE CASCADE
-    ) ENGINE=InnoDB`);
-    await nextPool.query(`CREATE TABLE IF NOT EXISTS staff (
-      staff_index TINYINT UNSIGNED NOT NULL PRIMARY KEY,
-      name VARCHAR(100) NOT NULL,
-      annual_leave DECIMAL(5,1) NOT NULL
-    ) ENGINE=InnoDB`);
-    await nextPool.query(`CREATE TABLE IF NOT EXISTS leave_taken (
-      staff_index TINYINT UNSIGNED NOT NULL,
-      leave_year SMALLINT UNSIGNED NOT NULL,
-      month TINYINT UNSIGNED NOT NULL,
-      days DECIMAL(5,1) NOT NULL DEFAULT 0,
-      PRIMARY KEY (staff_index, leave_year, month),
-      FOREIGN KEY (staff_index) REFERENCES staff (staff_index) ON DELETE CASCADE
-    ) ENGINE=InnoDB`);
-    const [leaveYearColumn] = await nextPool.query("SHOW COLUMNS FROM leave_taken LIKE 'leave_year'");
-    if (leaveYearColumn.length === 0) {
-      try {
-        await nextPool.query(
-          "ALTER TABLE leave_taken ADD COLUMN leave_year SMALLINT UNSIGNED NOT NULL DEFAULT 2026 AFTER staff_index, DROP PRIMARY KEY, ADD PRIMARY KEY (staff_index, leave_year, month)",
-        );
-      } catch (error) {
-        if (error.code !== "ER_DUP_FIELDNAME") throw error;
-        const [migratedColumn] = await nextPool.query("SHOW COLUMNS FROM leave_taken LIKE 'leave_year'");
-        if (migratedColumn.length === 0) throw error;
-      }
-    }
-    await nextPool.query(`CREATE TABLE IF NOT EXISTS leave_entitlement (
-      staff_index TINYINT UNSIGNED NOT NULL,
-      leave_year SMALLINT UNSIGNED NOT NULL,
-      annual_leave DECIMAL(5,1) NOT NULL,
-      PRIMARY KEY (staff_index, leave_year),
-      FOREIGN KEY (staff_index) REFERENCES staff (staff_index) ON DELETE CASCADE
-    ) ENGINE=InnoDB`);
-    await nextPool.query(`CREATE TABLE IF NOT EXISTS attendance (
-      month TINYINT UNSIGNED NOT NULL,
-      staff_index TINYINT UNSIGNED NOT NULL,
-      day TINYINT UNSIGNED NOT NULL,
-      value VARCHAR(8) NOT NULL DEFAULT '.',
-      PRIMARY KEY (month, staff_index, day),
-      FOREIGN KEY (staff_index) REFERENCES staff (staff_index) ON DELETE CASCADE
-    ) ENGINE=InnoDB`);
-    await nextPool.query(`CREATE TABLE IF NOT EXISTS checkin_log (
-      id INT UNSIGNED NOT NULL AUTO_INCREMENT PRIMARY KEY,
-      log_date DATE NOT NULL,
-      staff_index TINYINT UNSIGNED NOT NULL,
-      checkin CHAR(5) NOT NULL,
-      minutes_late INT NOT NULL,
-      deducted DECIMAL(3,1) NOT NULL,
-      created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
-      FOREIGN KEY (staff_index) REFERENCES staff (staff_index) ON DELETE CASCADE
-    ) ENGINE=InnoDB`);
+    await Promise.all([
+      nextDb.collection("users").createIndex({ email: 1 }, { unique: true }),
+      nextDb.collection("sessions").createIndex({ tokenHash: 1 }, { unique: true }),
+      nextDb.collection("sessions").createIndex({ expiresAt: 1 }, { expireAfterSeconds: 0 }),
+      nextDb.collection("staff").createIndex({ staffIndex: 1 }, { unique: true }),
+      nextDb.collection("leave_taken").createIndex(
+        { staffIndex: 1, leaveYear: 1, month: 1 },
+        { unique: true },
+      ),
+      nextDb.collection("leave_entitlement").createIndex(
+        { staffIndex: 1, leaveYear: 1 },
+        { unique: true },
+      ),
+      nextDb.collection("attendance").createIndex(
+        { month: 1, staffIndex: 1, day: 1 },
+        { unique: true },
+      ),
+    ]);
 
-    const [[{ total }]] = await nextPool.query("SELECT COUNT(*) AS total FROM staff");
-    if (total === 0) await seed(nextPool);
-    await nextPool.query(
-      "INSERT IGNORE INTO leave_entitlement (staff_index, leave_year, annual_leave) SELECT staff_index, 2026, annual_leave FROM staff",
-    );
-    await nextPool.query(
-      "INSERT IGNORE INTO leave_entitlement (staff_index, leave_year, annual_leave) SELECT staff_index, 2027, 18 FROM staff",
-    );
-    const [[{ total: count }]] = await nextPool.query("SELECT COUNT(*) AS total FROM staff");
-    staffCount = count;
+    if (await nextDb.collection("staff").countDocuments() === 0) await seed(nextDb);
+    const staffRows = await nextDb.collection("staff").find().toArray();
+    const entitlements = staffRows.flatMap((staff) => [
+      { staffIndex: staff.staffIndex, leaveYear: 2026, annualLeave: staff.annualLeave },
+      { staffIndex: staff.staffIndex, leaveYear: 2027, annualLeave: 18 },
+    ]);
+    if (entitlements.length) {
+      await nextDb.collection("leave_entitlement").bulkWrite(entitlements.map((entry) => ({
+        updateOne: {
+          filter: { staffIndex: entry.staffIndex, leaveYear: entry.leaveYear },
+          update: { $setOnInsert: entry },
+          upsert: true,
+        },
+      })));
+    }
+
+    staffCount = staffRows.length;
+    client = nextClient;
+    db = nextDb;
   } catch (error) {
-    await nextPool.end().catch(() => {});
+    await nextClient.close().catch(() => {});
     throw error;
   }
-  pool = nextPool;
 }
 
-async function seed(db) {
-  const connection = await db.getConnection();
-  try {
-    await connection.beginTransaction();
-    for (let i = 0; i < STAFF.length; i += 1) {
-      const [name, annual, months] = STAFF[i];
-      await connection.query("INSERT IGNORE INTO staff (staff_index, name, annual_leave) VALUES (?, ?, ?)", [i, name, annual]);
-      await connection.query(
-        "INSERT IGNORE INTO leave_taken (staff_index, leave_year, month, days) VALUES ?",
-        [months.map((days, m) => [i, 2026, m + 1, days])],
-      );
-    }
-    for (const month of Object.keys(ATTENDANCE)) {
-      const rows = [];
-      ATTENDANCE[month].forEach((text, i) => {
-        const values = expand(text);
-        for (let d = 0; d < daysInMonth(Number(month)); d += 1) {
-          rows.push([Number(month), i, d, values[d] || "."]);
-        }
-      });
-      await connection.query("INSERT IGNORE INTO attendance (month, staff_index, day, value) VALUES ?", [rows]);
-    }
-    await connection.commit();
-    console.log("New database seeded with the original 2026 data.");
-  } catch (error) {
-    await connection.rollback();
-    throw error;
-  } finally {
-    connection.release();
+async function seed(database) {
+  const staff = STAFF.map(([name, annualLeave], staffIndex) => ({
+    staffIndex,
+    name,
+    annualLeave,
+  }));
+  await database.collection("staff").bulkWrite(staff.map((entry) => ({
+    updateOne: {
+      filter: { staffIndex: entry.staffIndex },
+      update: { $setOnInsert: entry },
+      upsert: true,
+    },
+  })));
+
+  const leaveTaken = STAFF.flatMap(([, , months], staffIndex) =>
+    months.map((days, month) => ({ staffIndex, leaveYear: 2026, month: month + 1, days })),
+  );
+  await database.collection("leave_taken").bulkWrite(leaveTaken.map((entry) => ({
+    updateOne: {
+      filter: { staffIndex: entry.staffIndex, leaveYear: entry.leaveYear, month: entry.month },
+      update: { $setOnInsert: entry },
+      upsert: true,
+    },
+  })));
+
+  const attendance = [];
+  for (const [monthText, rows] of Object.entries(ATTENDANCE)) {
+    const month = Number(monthText);
+    rows.forEach((text, staffIndex) => {
+      const values = expand(text);
+      for (let day = 0; day < daysInMonth(month); day += 1) {
+        attendance.push({ month, staffIndex, day, value: values[day] || "." });
+      }
+    });
   }
+  if (attendance.length) {
+    await database.collection("attendance").bulkWrite(attendance.map((entry) => ({
+      updateOne: {
+        filter: { month: entry.month, staffIndex: entry.staffIndex, day: entry.day },
+        update: { $setOnInsert: entry },
+        upsert: true,
+      },
+    })));
+  }
+  console.log("New MongoDB database seeded with the original 2026 data.");
 }
 
 function dbErrorMessage(error) {
-  const hints = {
-    ECONNREFUSED: "MySQL is not running or the host/port is wrong. Start MySQL (for example in XAMPP) and check MYSQL_HOST / MYSQL_PORT.",
-    ER_ACCESS_DENIED_ERROR: "MySQL rejected the user name or password. Check MYSQL_USER / MYSQL_PASSWORD in .env.",
-    ER_DBACCESS_DENIED_ERROR: "This MySQL user may not create or use the database. Grant it access or use another user.",
-    ENOTFOUND: "The MySQL host name could not be found. Check MYSQL_HOST.",
-    PUBLIC_KEY_RETRIEVAL_NOT_ALLOWED: "Enable TLS with MYSQL_SSL=true, or configure MYSQL_SERVER_PUBLIC_KEY_FILE with a trusted server public-key PEM. Avoid allowing public-key retrieval on an untrusted network.",
-  };
-  return (hints[error.code] ? hints[error.code] + " " : "") + "(" + (error.code || "error") + ": " + error.message + ")";
+  const hint = error.name === "MongoServerSelectionError"
+    ? " Check that the Atlas cluster is running, the connection string is correct, and this IP is allowed in Atlas Network Access."
+    : "";
+  return hint + "(" + (error.code || error.name || "error") + ": " + error.message + ")";
 }
 
 function ensureReady() {
   if (!readyPromise) {
     readyPromise = initDatabase().catch((error) => {
       readyPromise = null; // retry on the next request
-      throw httpError("Cannot use the MySQL database. " + dbErrorMessage(error), 503);
+      throw httpError("Cannot use the MongoDB database. " + dbErrorMessage(error), 503);
     });
   }
   return readyPromise;
@@ -402,55 +357,53 @@ function validDate(date) {
 // ---------- data operations ----------
 
 async function syncData() {
-  const [staffRows] = await pool.query("SELECT staff_index, name, annual_leave FROM staff ORDER BY staff_index");
-  const [leaveRows] = await pool.query("SELECT staff_index, leave_year, month, days FROM leave_taken");
-  const [entitlementRows] = await pool.query(
-    "SELECT staff_index, leave_year, annual_leave FROM leave_entitlement",
-  );
-  const [attendanceRows] = await pool.query(
-    "SELECT month, staff_index, day, value FROM attendance ORDER BY month, staff_index, day",
-  );
-  const [logRows] = await pool.query(
-    "SELECT log_date, staff_index, checkin, minutes_late, deducted FROM checkin_log ORDER BY id DESC",
-  );
+  const [staffRows, leaveRows, entitlementRows, attendanceRows, logRows] = await Promise.all([
+    db.collection("staff").find().sort({ staffIndex: 1 }).toArray(),
+    db.collection("leave_taken").find().toArray(),
+    db.collection("leave_entitlement").find().toArray(),
+    db.collection("attendance").find().sort({ month: 1, staffIndex: 1, day: 1 }).toArray(),
+    db.collection("checkin_log").find().sort({ _id: -1 }).toArray(),
+  ]);
 
   const leave = {};
   LEAVE_YEARS.forEach((year) => {
     leave[year] = staffRows.map((row) => ({
       name: row.name,
-      annual: Number(row.annual_leave),
+      annual: Number(row.annualLeave),
       months: Array(12).fill(0),
     }));
   });
   entitlementRows.forEach((row) => {
-    if (leave[row.leave_year] && leave[row.leave_year][row.staff_index]) {
-      leave[row.leave_year][row.staff_index].annual = Number(row.annual_leave);
+    if (leave[row.leaveYear] && leave[row.leaveYear][row.staffIndex]) {
+      leave[row.leaveYear][row.staffIndex].annual = Number(row.annualLeave);
     }
   });
   leaveRows.forEach((row) => {
-    if (leave[row.leave_year] && leave[row.leave_year][row.staff_index]) {
-      leave[row.leave_year][row.staff_index].months[row.month - 1] = Number(row.days);
+    if (leave[row.leaveYear] && leave[row.leaveYear][row.staffIndex]) {
+      leave[row.leaveYear][row.staffIndex].months[row.month - 1] = Number(row.days);
     }
   });
 
   const attendance = {};
   attendanceRows.forEach((row) => {
-    const month = attendance[row.month] || (attendance[row.month] = {
+    const monthData = attendance[row.month] || (attendance[row.month] = {
       days: daysInMonth(row.month),
       names: staffRows.map((s) => s.name),
       rows: staffRows.map(() => Array(daysInMonth(row.month)).fill(".")),
     });
-    if (month.rows[row.staff_index] && row.day < month.days) month.rows[row.staff_index][row.day] = row.value;
+    if (monthData.rows[row.staffIndex] && row.day < monthData.days) {
+      monthData.rows[row.staffIndex][row.day] = row.value;
+    }
   });
 
   return {
     attendance,
     leave,
     log: logRows.map((row) => ({
-      i: row.staff_index,
-      date: row.log_date,
+      i: row.staffIndex,
+      date: row.logDate,
       ci: row.checkin,
-      late: row.minutes_late,
+      late: row.minutesLate,
       d: Number(row.deducted),
     })),
   };
@@ -462,9 +415,10 @@ async function writeAttendance(body) {
       dayIndex < 0 || dayIndex >= daysInMonth(month) || !validAttendanceValue(value)) {
     throw httpError("Invalid attendance update.", 400);
   }
-  await pool.query(
-    "INSERT INTO attendance (month, staff_index, day, value) VALUES (?, ?, ?, ?) ON DUPLICATE KEY UPDATE value = VALUES(value)",
-    [month, staffIndex, dayIndex, value],
+  await db.collection("attendance").updateOne(
+    { month, staffIndex, day: dayIndex },
+    { $set: { value } },
+    { upsert: true },
   );
   return { ok: true };
 }
@@ -475,19 +429,20 @@ async function writeAttendanceBatch(body) {
       values.some((row) => !Array.isArray(row) || row.length > daysInMonth(month))) {
     throw httpError("Invalid attendance reset.", 400);
   }
-  const rows = [];
+  const operations = [];
   values.forEach((staffValues, staffIndex) => {
     staffValues.forEach((value, dayIndex) => {
       if (!validAttendanceValue(value)) throw httpError("Invalid attendance value.", 400);
-      rows.push([month, staffIndex, dayIndex, value]);
+      operations.push({
+        updateOne: {
+          filter: { month, staffIndex, day: dayIndex },
+          update: { $set: { value } },
+          upsert: true,
+        },
+      });
     });
   });
-  if (rows.length) {
-    await pool.query(
-      "INSERT INTO attendance (month, staff_index, day, value) VALUES ? ON DUPLICATE KEY UPDATE value = VALUES(value)",
-      [rows],
-    );
-  }
+  if (operations.length) await db.collection("attendance").bulkWrite(operations);
   return { ok: true };
 }
 
@@ -497,9 +452,10 @@ async function writeLeave(body) {
       monthIndex > 11 || !validHalfDayValue(value)) {
     throw httpError("Invalid leave balance update.", 400);
   }
-  await pool.query(
-    "INSERT INTO leave_taken (staff_index, leave_year, month, days) VALUES (?, ?, ?, ?) ON DUPLICATE KEY UPDATE days = VALUES(days)",
-    [staffIndex, year, monthIndex + 1, value],
+  await db.collection("leave_taken").updateOne(
+    { staffIndex, leaveYear: year, month: monthIndex + 1 },
+    { $set: { days: value } },
+    { upsert: true },
   );
   return { ok: true };
 }
@@ -509,17 +465,20 @@ async function writeLeaveBatch(body) {
   if (!validLeaveYear(year) || !Array.isArray(values) || values.length !== staffCount * 12) {
     throw httpError("Invalid leave balance reset.", 400);
   }
-  const rows = values.map((entry) => {
+  const operations = values.map((entry) => {
     if (!entry || !validStaffIndex(entry.staffIndex) || !Number.isInteger(entry.monthIndex) ||
         entry.monthIndex < 0 || entry.monthIndex > 11 || !validHalfDayValue(entry.value)) {
       throw httpError("Invalid leave balance value.", 400);
     }
-    return [entry.staffIndex, year, entry.monthIndex + 1, entry.value];
+    return {
+      updateOne: {
+        filter: { staffIndex: entry.staffIndex, leaveYear: year, month: entry.monthIndex + 1 },
+        update: { $set: { days: entry.value } },
+        upsert: true,
+      },
+    };
   });
-  await pool.query(
-    "INSERT INTO leave_taken (staff_index, leave_year, month, days) VALUES ? ON DUPLICATE KEY UPDATE days = VALUES(days)",
-    [rows],
-  );
+  if (operations.length) await db.collection("leave_taken").bulkWrite(operations);
   return { ok: true };
 }
 
@@ -534,38 +493,41 @@ async function writeCheckin(body) {
   const year = Number(date.slice(0, 4));
   if (!validLeaveYear(year)) throw httpError("Check-in date must be in a supported leave year.", 400);
   const month = Number(date.slice(5, 7));
-  const connection = await pool.getConnection();
+  const session = client.startSession();
+  let updatedLeave;
   try {
-    await connection.beginTransaction();
-    await connection.query(
-      "INSERT INTO leave_taken (staff_index, leave_year, month, days) VALUES (?, ?, ?, ?) ON DUPLICATE KEY UPDATE days = days + VALUES(days)",
-      [staffIndex, year, month, deduction],
-    );
-    await connection.query(
-      "INSERT INTO checkin_log (log_date, staff_index, checkin, minutes_late, deducted) VALUES (?, ?, ?, ?, ?)",
-      [date, staffIndex, checkin, late, deduction],
-    );
-    const [[row]] = await connection.query(
-      "SELECT days FROM leave_taken WHERE staff_index = ? AND leave_year = ? AND month = ?",
-      [staffIndex, year, month],
-    );
-    await connection.commit();
+    await session.withTransaction(async () => {
+      await db.collection("leave_taken").updateOne(
+        { staffIndex, leaveYear: year, month },
+        { $inc: { days: deduction }, $setOnInsert: { staffIndex, leaveYear: year, month } },
+        { upsert: true, session },
+      );
+      await db.collection("checkin_log").insertOne({
+        logDate: date,
+        staffIndex,
+        checkin,
+        minutesLate: late,
+        deducted: deduction,
+      }, { session });
+      const row = await db.collection("leave_taken").findOne(
+        { staffIndex, leaveYear: year, month },
+        { session, projection: { days: 1 } },
+      );
+      updatedLeave = Number(row.days);
+    });
     return {
       ok: true,
       deduction,
-      updatedLeave: Number(row.days),
+      updatedLeave,
       logEntry: { i: staffIndex, date, ci: checkin, late, d: deduction },
     };
-  } catch (error) {
-    await connection.rollback();
-    throw error;
   } finally {
-    connection.release();
+    await session.endSession();
   }
 }
 
 async function clearCheckins() {
-  await pool.query("DELETE FROM checkin_log");
+  await db.collection("checkin_log").deleteMany({});
   return { ok: true };
 }
 
@@ -698,11 +660,11 @@ async function handle(request, response) {
 async function main() {
   try {
     await ensureReady();
-    const DB = getDatabaseConfig();
-    console.log("Connected to MySQL database \"" + DB.database + "\" on " + DB.host + ":" + DB.port + ".");
+    const config = getDatabaseConfig();
+    console.log("Connected to MongoDB database \"" + config.database + "\".");
   } catch (error) {
     console.error(error.message);
-    console.error("The page will still open; it will keep retrying MySQL on each request.");
+    console.error("The page will still open; it will keep retrying MongoDB on each request.");
   }
   const server = http.createServer((request, response) => {
     handle(request, response).catch((error) => {
@@ -714,6 +676,20 @@ async function main() {
   server.listen(PORT, HOST, () => {
     console.log("CG Staff Check-In running at http://" + HOST + ":" + PORT);
   });
+  const shutdown = () => {
+    server.close((error) => {
+      if (error) {
+        console.error("Could not close the HTTP server:", error.message);
+        process.exitCode = 1;
+      }
+      disconnectFromMongoDB().catch((closeError) => {
+        console.error("Could not close the MongoDB connection:", closeError.message);
+        process.exitCode = 1;
+      });
+    });
+  };
+  process.once("SIGINT", shutdown);
+  process.once("SIGTERM", shutdown);
 }
 
 module.exports = handle;
